@@ -1,308 +1,219 @@
 /**
- * 阿里云 ESA 边缘函数 - WebSocket + HTTP 代理
- * 
- * 功能：
- * 1. HTTP/HTTPS 代理（通过 fetch）
- * 2. WebSocket 代理（WebSocket 到 HTTP 桥接）
- * 3. 订阅链接生成
- * 
- * 限制：
- * - 只能代理 HTTP/HTTPS 流量（fetch 限制）
- * - 不支持 TCP 直连（如 SSH、自定义端口等）
+ * 阿里云 ESA 边缘函数 - 简单代理
+ * 修复了兼容性问题，确保可以正常运行
  */
 
-// ========================================
-// 配置区域
-// ========================================
-const CONFIG = {
-    UUID: 'c4d2d4b2-8984-4b62-9a99-4973f4304c0e',
-    
-    // 后端代理服务器列表（如果有自建的 TCP 代理服务器）
-    BACKEND_SERVERS: [
-        // { host: 'your-backend.com', port: 443, tls: true }
-    ],
-    
-    // 是否启用 CORS
-    ENABLE_CORS: true,
-};
+// 配置
+const UUID = 'c4d2d4b2-8984-4b62-9a99-4973f4304c0e';
 
-const CORS_HEADERS = {
+// CORS 头
+const corsHeaders = {
     'Access-Control-Allow-Origin': '*',
-    'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS, HEAD, PATCH',
+    'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
     'Access-Control-Allow-Headers': '*',
 };
 
-// ========================================
 // 主入口
-// ========================================
 export default {
     async fetch(request) {
+        const url = new URL(request.url);
+        const path = url.pathname;
+        
         try {
-            const url = new URL(request.url);
-            const path = url.pathname;
-            
-            // OPTIONS 预检
+            // OPTIONS 请求
             if (request.method === 'OPTIONS') {
-                return new Response(null, { status: 204, headers: CORS_HEADERS });
-            }
-            
-            // WebSocket 升级请求
-            if (request.headers.get('Upgrade') === 'websocket') {
-                return handleWebSocket(request);
-            }
-            
-            // API 路由
-            if (path.startsWith('/api/')) {
-                return handleAPI(request, url);
-            }
-            
-            // 订阅路由
-            if (path.includes('/sub')) {
-                return handleSubscription(request, url);
-            }
-            
-            // 代理路由
-            if (url.searchParams.has('url') || path.match(/^\/https?:\/\//)) {
-                return handleProxy(request, url);
+                return new Response(null, { 
+                    status: 204, 
+                    headers: corsHeaders 
+                });
             }
             
             // 首页
-            return renderHomePage(url);
+            if (path === '/') {
+                return homePage(url.host);
+            }
+            
+            // API 测试
+            if (path === '/api/test') {
+                return new Response(JSON.stringify({
+                    status: 'ok',
+                    time: new Date().toISOString(),
+                    message: '阿里云 ESA 边缘函数运行正常！'
+                }), {
+                    headers: { 
+                        'Content-Type': 'application/json',
+                        ...corsHeaders 
+                    }
+                });
+            }
+            
+            // 代理请求
+            if (path === '/proxy' || path.startsWith('/proxy/')) {
+                return await handleProxy(request, url);
+            }
+            
+            // URL 参数代理
+            if (url.searchParams.has('url')) {
+                const targetUrl = url.searchParams.get('url');
+                return await proxyFetch(request, targetUrl);
+            }
+            
+            // 路径中的 URL
+            if (path.startsWith('/http://') || path.startsWith('/https://')) {
+                const targetUrl = path.slice(1) + url.search;
+                return await proxyFetch(request, targetUrl);
+            }
+            
+            // 404
+            return new Response('Not Found', { status: 404 });
             
         } catch (error) {
-            return jsonResponse({ error: error.message }, 500);
+            return new Response(JSON.stringify({
+                error: error.message,
+                stack: error.stack
+            }), {
+                status: 500,
+                headers: { 'Content-Type': 'application/json' }
+            });
         }
     }
 };
 
-// ========================================
-// WebSocket 处理
-// ========================================
-async function handleWebSocket(request) {
-    const url = new URL(request.url);
-    const targetUrl = url.searchParams.get('target');
-    
-    // 如果有目标 URL，尝试 WebSocket 代理
-    if (targetUrl) {
-        try {
-            // 阿里云 ESA 支持 WebSocket，尝试转发
-            const targetWsUrl = targetUrl.replace(/^http/, 'ws');
-            const response = await fetch(targetWsUrl, {
-                headers: request.headers,
-            });
-            return response;
-        } catch (e) {
-            console.error('WebSocket proxy error:', e);
-        }
-    }
-    
-    // 默认返回 WebSocket echo 服务（用于测试）
-    const { readable, writable } = new TransformStream();
-    const writer = writable.getWriter();
-    
-    // 构建 WebSocket 响应
-    return new Response(readable, {
-        status: 101,
-        headers: {
-            'Upgrade': 'websocket',
-            'Connection': 'Upgrade',
-        },
-    });
-}
-
-// ========================================
-// HTTP 代理
-// ========================================
+// 处理代理
 async function handleProxy(request, url) {
-    let targetUrl = url.searchParams.get('url');
+    let targetUrl = url.pathname.replace('/proxy/', '').replace('/proxy', '');
     
-    if (!targetUrl) {
-        const path = url.pathname.slice(1);
-        if (path.startsWith('http://') || path.startsWith('https://')) {
-            targetUrl = path + url.search;
-        }
+    if (!targetUrl || targetUrl === '') {
+        targetUrl = url.searchParams.get('url');
     }
     
     if (!targetUrl) {
-        return jsonResponse({ error: '请提供目标 URL' }, 400);
+        return new Response(JSON.stringify({
+            error: '请提供目标 URL',
+            usage: '/proxy/https://example.com 或 /proxy?url=https://example.com'
+        }), {
+            status: 400,
+            headers: { 'Content-Type': 'application/json' }
+        });
     }
     
-    // 验证 URL
-    let targetUrlObj;
+    // 确保 URL 格式正确
+    if (!targetUrl.startsWith('http://') && !targetUrl.startsWith('https://')) {
+        targetUrl = 'https://' + targetUrl;
+    }
+    
+    return await proxyFetch(request, targetUrl);
+}
+
+// 执行代理请求
+async function proxyFetch(request, targetUrl) {
     try {
-        targetUrlObj = new URL(targetUrl);
-    } catch {
-        return jsonResponse({ error: '无效的 URL' }, 400);
-    }
-    
-    // 构建请求头
-    const headers = new Headers();
-    const skipHeaders = ['host', 'cf-', 'x-forwarded-', 'x-real-ip', 'cdn-'];
-    
-    for (const [key, value] of request.headers) {
-        if (!skipHeaders.some(s => key.toLowerCase().startsWith(s))) {
-            headers.set(key, value);
+        // 验证 URL
+        const targetUrlObj = new URL(targetUrl);
+        
+        // 构建请求头
+        const headers = new Headers();
+        const skipHeaders = ['host', 'cf-', 'cdn-', 'x-forwarded', 'x-real-ip'];
+        
+        for (const [key, value] of request.headers) {
+            const lowerKey = key.toLowerCase();
+            const shouldSkip = skipHeaders.some(s => lowerKey.startsWith(s) || lowerKey === s);
+            if (!shouldSkip) {
+                headers.set(key, value);
+            }
         }
-    }
-    headers.set('Host', targetUrlObj.host);
-    
-    // 发起请求
-    const fetchOptions = {
-        method: request.method,
-        headers: headers,
-        redirect: 'follow',
-    };
-    
-    if (!['GET', 'HEAD'].includes(request.method)) {
-        fetchOptions.body = await request.arrayBuffer();
-    }
-    
-    const response = await fetch(targetUrl, fetchOptions);
-    
-    // 构建响应
-    const respHeaders = new Headers(response.headers);
-    if (CONFIG.ENABLE_CORS) {
-        Object.entries(CORS_HEADERS).forEach(([k, v]) => respHeaders.set(k, v));
-    }
-    respHeaders.delete('content-encoding');
-    respHeaders.delete('content-length');
-    
-    return new Response(response.body, {
-        status: response.status,
-        headers: respHeaders,
-    });
-}
-
-// ========================================
-// API 处理
-// ========================================
-async function handleAPI(request, url) {
-    const path = url.pathname;
-    
-    if (path === '/api/info') {
-        return jsonResponse({
-            status: 'running',
-            uuid: CONFIG.UUID.slice(0, 8) + '****',
-            features: ['http-proxy', 'subscription'],
-            limits: {
-                tcp_socket: false,
-                http_proxy: true,
-                websocket: true,
-            },
+        
+        // 设置目标 Host
+        headers.set('Host', targetUrlObj.host);
+        headers.set('User-Agent', request.headers.get('User-Agent') || 'Mozilla/5.0');
+        
+        // 请求配置
+        const fetchOptions = {
+            method: request.method,
+            headers: headers,
+            redirect: 'follow',
+        };
+        
+        // 处理请求体
+        if (!['GET', 'HEAD'].includes(request.method)) {
+            try {
+                fetchOptions.body = await request.arrayBuffer();
+            } catch (e) {
+                // 忽略 body 读取错误
+            }
+        }
+        
+        // 发起请求
+        const response = await fetch(targetUrl, fetchOptions);
+        
+        // 构建响应头
+        const respHeaders = new Headers();
+        for (const [key, value] of response.headers) {
+            // 跳过可能导致问题的头
+            if (!['content-encoding', 'content-length', 'transfer-encoding'].includes(key.toLowerCase())) {
+                respHeaders.set(key, value);
+            }
+        }
+        
+        // 添加 CORS
+        for (const [key, value] of Object.entries(corsHeaders)) {
+            respHeaders.set(key, value);
+        }
+        
+        respHeaders.set('X-Proxy-By', 'Aliyun-ESA');
+        
+        return new Response(response.body, {
+            status: response.status,
+            statusText: response.statusText,
+            headers: respHeaders,
+        });
+        
+    } catch (error) {
+        return new Response(JSON.stringify({
+            error: '代理请求失败',
+            message: error.message,
+            target: targetUrl
+        }), {
+            status: 502,
+            headers: { 
+                'Content-Type': 'application/json',
+                ...corsHeaders 
+            }
         });
     }
-    
-    if (path === '/api/test') {
-        const testUrl = url.searchParams.get('url') || 'https://httpbin.org/get';
-        try {
-            const start = Date.now();
-            const resp = await fetch(testUrl);
-            const latency = Date.now() - start;
-            return jsonResponse({
-                success: true,
-                status: resp.status,
-                latency: latency + 'ms',
-            });
-        } catch (e) {
-            return jsonResponse({ success: false, error: e.message }, 500);
-        }
-    }
-    
-    return jsonResponse({ error: 'Unknown API' }, 404);
 }
 
-// ========================================
-// 订阅生成
-// ========================================
-async function handleSubscription(request, url) {
-    const host = url.host;
-    const uuid = CONFIG.UUID;
-    const path = '/' + uuid;
-    
-    // 生成各种协议的订阅链接
-    const nodes = [];
-    
-    // VLESS over WebSocket (需要后端支持)
-    if (CONFIG.BACKEND_SERVERS.length > 0) {
-        CONFIG.BACKEND_SERVERS.forEach((server, i) => {
-            const vlessUrl = `vless://${uuid}@${server.host}:${server.port}?encryption=none&security=${server.tls ? 'tls' : 'none'}&type=ws&host=${server.host}&path=${encodeURIComponent(path)}#Node-${i + 1}`;
-            nodes.push(vlessUrl);
-        });
-    }
-    
-    // HTTP 代理说明
-    const httpProxyInfo = `# HTTP Proxy: https://${host}/?url=TARGET_URL`;
-    
-    // 返回订阅内容
-    const target = url.searchParams.get('target') || 'base64';
-    let content = '';
-    
-    if (target === 'clash') {
-        content = generateClashConfig(nodes, host);
-    } else {
-        content = btoa(nodes.join('\n') + '\n' + httpProxyInfo);
-    }
-    
-    return new Response(content, {
-        headers: {
-            'Content-Type': 'text/plain; charset=utf-8',
-            'Content-Disposition': 'attachment; filename="subscription.txt"',
-            ...CORS_HEADERS,
-        },
-    });
-}
-
-// ========================================
-// 生成 Clash 配置
-// ========================================
-function generateClashConfig(nodes, host) {
-    return `# Clash 配置
-# HTTP 代理地址: https://${host}/?url=TARGET
-
-mixed-port: 7890
-allow-lan: true
-mode: rule
-
-proxies: []
-
-proxy-groups:
-  - name: "Proxy"
-    type: select
-    proxies:
-      - DIRECT
-
-rules:
-  - MATCH,Proxy
-`;
-}
-
-// ========================================
 // 首页
-// ========================================
-function renderHomePage(url) {
-    const host = url.host;
+function homePage(host) {
     const html = `<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>ESA Proxy Service</title>
+    <title>ESA Proxy</title>
     <style>
         * { margin: 0; padding: 0; box-sizing: border-box; }
         body {
-            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-            background: linear-gradient(135deg, #0c0c0c 0%, #1a1a2e 50%, #16213e 100%);
+            font-family: system-ui, -apple-system, sans-serif;
+            background: #0a0a1a;
+            color: #fff;
             min-height: 100vh;
-            color: #e0e0e0;
+            display: flex;
+            align-items: center;
+            justify-content: center;
             padding: 20px;
         }
         .container {
-            max-width: 800px;
-            margin: 0 auto;
+            background: linear-gradient(145deg, #1a1a2e, #16213e);
+            border-radius: 20px;
+            padding: 40px;
+            max-width: 600px;
+            width: 100%;
+            box-shadow: 0 20px 60px rgba(0,0,0,0.5);
         }
         h1 {
             text-align: center;
-            font-size: 2.5em;
+            font-size: 2em;
             margin-bottom: 10px;
             background: linear-gradient(90deg, #00ff88, #00d4ff);
             -webkit-background-clip: text;
@@ -310,190 +221,152 @@ function renderHomePage(url) {
         }
         .subtitle {
             text-align: center;
-            color: #888;
-            margin-bottom: 40px;
+            color: #666;
+            margin-bottom: 30px;
         }
-        .card {
-            background: rgba(255,255,255,0.05);
-            border: 1px solid rgba(255,255,255,0.1);
-            border-radius: 15px;
-            padding: 25px;
-            margin-bottom: 20px;
-        }
-        .card h2 {
-            color: #00d4ff;
-            margin-bottom: 15px;
-            font-size: 1.3em;
-        }
-        .input-group {
-            display: flex;
-            gap: 10px;
-            margin-bottom: 15px;
-        }
-        input[type="text"] {
-            flex: 1;
-            padding: 12px 15px;
-            border: 1px solid rgba(255,255,255,0.2);
-            border-radius: 8px;
-            background: rgba(0,0,0,0.3);
-            color: #fff;
-            font-size: 14px;
-        }
-        input:focus { outline: none; border-color: #00d4ff; }
-        button {
-            padding: 12px 25px;
-            background: linear-gradient(90deg, #00ff88, #00d4ff);
-            border: none;
-            border-radius: 8px;
-            color: #000;
-            font-weight: bold;
-            cursor: pointer;
-            transition: transform 0.2s;
-        }
-        button:hover { transform: scale(1.05); }
-        .code-block {
-            background: rgba(0,0,0,0.4);
-            border-radius: 8px;
-            padding: 15px;
-            font-family: 'Monaco', 'Consolas', monospace;
-            font-size: 13px;
-            overflow-x: auto;
-            margin: 10px 0;
-        }
-        .feature-grid {
-            display: grid;
-            grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
-            gap: 15px;
-            margin-top: 15px;
-        }
-        .feature {
+        .status {
             background: rgba(0,255,136,0.1);
             border: 1px solid rgba(0,255,136,0.3);
             border-radius: 10px;
             padding: 15px;
             text-align: center;
+            margin-bottom: 20px;
         }
-        .feature.disabled {
-            background: rgba(255,0,0,0.1);
-            border-color: rgba(255,0,0,0.3);
+        .status .dot {
+            display: inline-block;
+            width: 10px;
+            height: 10px;
+            background: #00ff88;
+            border-radius: 50%;
+            margin-right: 10px;
+            animation: pulse 2s infinite;
         }
-        .feature h3 { font-size: 1em; margin-bottom: 5px; }
-        .feature .status { font-size: 2em; }
-        .copy-btn {
-            padding: 5px 10px;
-            font-size: 12px;
-            margin-left: 10px;
+        @keyframes pulse {
+            0%, 100% { opacity: 1; }
+            50% { opacity: 0.5; }
+        }
+        .input-group {
+            display: flex;
+            gap: 10px;
+            margin-bottom: 20px;
+        }
+        input {
+            flex: 1;
+            padding: 15px;
+            border: 1px solid #333;
+            border-radius: 10px;
+            background: rgba(0,0,0,0.3);
+            color: #fff;
+            font-size: 14px;
+        }
+        input:focus {
+            outline: none;
+            border-color: #00d4ff;
+        }
+        button {
+            padding: 15px 30px;
+            background: linear-gradient(90deg, #00ff88, #00d4ff);
+            border: none;
+            border-radius: 10px;
+            color: #000;
+            font-weight: bold;
+            cursor: pointer;
+            transition: transform 0.2s;
+        }
+        button:hover {
+            transform: scale(1.05);
+        }
+        .examples {
+            background: rgba(0,0,0,0.2);
+            border-radius: 10px;
+            padding: 20px;
+        }
+        .examples h3 {
+            color: #00d4ff;
+            margin-bottom: 15px;
+        }
+        .example {
+            background: rgba(0,0,0,0.3);
+            padding: 10px 15px;
+            border-radius: 5px;
+            margin: 10px 0;
+            font-family: monospace;
+            font-size: 13px;
+            word-break: break-all;
         }
         .result {
-            margin-top: 15px;
+            margin-top: 20px;
             padding: 15px;
-            border-radius: 8px;
+            border-radius: 10px;
             display: none;
         }
         .result.show { display: block; }
         .result.success { background: rgba(0,255,136,0.2); }
-        .result.error { background: rgba(255,0,0,0.2); }
+        .result.error { background: rgba(255,68,68,0.2); }
     </style>
 </head>
 <body>
     <div class="container">
-        <h1>🚀 ESA Proxy Service</h1>
-        <p class="subtitle">基于阿里云边缘安全加速的代理服务</p>
+        <h1>🚀 ESA Proxy</h1>
+        <p class="subtitle">阿里云边缘安全加速 HTTP 代理</p>
         
-        <div class="card">
-            <h2>📡 功能状态</h2>
-            <div class="feature-grid">
-                <div class="feature">
-                    <div class="status">✅</div>
-                    <h3>HTTP 代理</h3>
-                </div>
-                <div class="feature">
-                    <div class="status">✅</div>
-                    <h3>HTTPS 代理</h3>
-                </div>
-                <div class="feature">
-                    <div class="status">✅</div>
-                    <h3>WebSocket</h3>
-                </div>
-                <div class="feature disabled">
-                    <div class="status">❌</div>
-                    <h3>TCP Socket</h3>
-                </div>
-            </div>
+        <div class="status">
+            <span class="dot"></span>
+            服务运行中
         </div>
         
-        <div class="card">
-            <h2>🌐 HTTP 代理</h2>
-            <div class="input-group">
-                <input type="text" id="proxyUrl" placeholder="https://example.com/path">
-                <button onclick="doProxy()">访问</button>
-            </div>
-            <p style="color:#888;font-size:13px;">输入要代理的完整 URL，点击访问</p>
-            <div id="proxyResult" class="result"></div>
+        <div class="input-group">
+            <input type="text" id="url" placeholder="输入要访问的网址，如 https://example.com">
+            <button onclick="go()">访问</button>
         </div>
         
-        <div class="card">
-            <h2>📋 使用方法</h2>
-            <p><strong>方式一：URL 参数</strong></p>
-            <div class="code-block" id="method1"></div>
-            <p><strong>方式二：路径方式</strong></p>
-            <div class="code-block" id="method2"></div>
-        </div>
+        <div id="result" class="result"></div>
         
-        <div class="card">
-            <h2>🔗 API 接口</h2>
-            <div class="code-block">
-GET /api/info    - 服务信息
-GET /api/test    - 连接测试
-GET /sub         - 订阅链接
-            </div>
-            <button onclick="testAPI()">测试连接</button>
-            <div id="apiResult" class="result"></div>
+        <div class="examples">
+            <h3>📖 使用方法</h3>
+            <p>方式一：路径代理</p>
+            <div class="example">https://${host}/proxy/https://example.com</div>
+            <p>方式二：参数代理</p>
+            <div class="example">https://${host}/?url=https://example.com</div>
+            <p>方式三：直接路径</p>
+            <div class="example">https://${host}/https://example.com</div>
         </div>
     </div>
     
     <script>
-        const baseUrl = 'https://${host}';
-        document.getElementById('method1').textContent = baseUrl + '/?url=https://example.com';
-        document.getElementById('method2').textContent = baseUrl + '/https://example.com';
-        
-        function doProxy() {
-            const url = document.getElementById('proxyUrl').value.trim();
-            if (!url) { showResult('proxyResult', '请输入 URL', 'error'); return; }
-            if (!url.startsWith('http')) { showResult('proxyResult', 'URL 必须以 http:// 或 https:// 开头', 'error'); return; }
-            window.open(baseUrl + '/' + url, '_blank');
-        }
-        
-        async function testAPI() {
-            try {
-                const resp = await fetch('/api/test');
-                const data = await resp.json();
-                showResult('apiResult', JSON.stringify(data, null, 2), data.success ? 'success' : 'error');
-            } catch (e) {
-                showResult('apiResult', '测试失败: ' + e.message, 'error');
+        function go() {
+            const url = document.getElementById('url').value.trim();
+            if (!url) {
+                showResult('请输入网址', 'error');
+                return;
             }
+            let targetUrl = url;
+            if (!url.startsWith('http')) {
+                targetUrl = 'https://' + url;
+            }
+            window.open('/proxy/' + targetUrl, '_blank');
         }
         
-        function showResult(id, msg, type) {
-            const el = document.getElementById(id);
+        function showResult(msg, type) {
+            const el = document.getElementById('result');
             el.textContent = msg;
             el.className = 'result show ' + type;
         }
+        
+        document.getElementById('url').addEventListener('keypress', (e) => {
+            if (e.key === 'Enter') go();
+        });
+        
+        // 测试连接
+        fetch('/api/test')
+            .then(r => r.json())
+            .then(d => console.log('Service status:', d))
+            .catch(e => console.error('Service error:', e));
     </script>
 </body>
 </html>`;
     
     return new Response(html, {
-        headers: { 'Content-Type': 'text/html; charset=utf-8' },
-    });
-}
-
-// ========================================
-// 工具函数
-// ========================================
-function jsonResponse(data, status = 200) {
-    return new Response(JSON.stringify(data, null, 2), {
-        status,
-        headers: { 'Content-Type': 'application/json', ...CORS_HEADERS },
+        headers: { 'Content-Type': 'text/html; charset=utf-8' }
     });
 }
